@@ -1,11 +1,11 @@
 """Seed v2.0: a growing, symmetric Seed language model for the 150k Seed v2.0 tokenizer (trainer + model).
 
-Forked from Seed v4 (read-only source). Kept VERBATIM from v4: Cell, Layer
+Forked from C:\\Users\\mcgar\\Desktop\\Seed\\seed_v4.py (read-only, never modified). Kept VERBATIM from v4: Cell, Layer
 (GQA cells + router competition + decor/balance aux), widen/deepen/reinit_cell (exact function-preserving growth),
 Muon + AdamW, build_opts carry-over, _sync_opt_devices (the fused-AdamW device fix, called after every build/load/restore),
 EMA, safe_save, memory probe / selective gradient checkpointing, hunger, cool -> trial-vs-control growth cycle, immune.
 New in v2.0:
-  * native HuggingFace `tokenizers` (150,000 ByteLevel BPE, tokenizers/seed-bpe150k-v2/tokenizer.json)
+  * native HuggingFace `tokenizers` (150,000 ByteLevel BPE, D:\\seed_v2\\tokenizer_v2\\tokenizer.json)
   * factorized TIED embedding/head: E (V x e_dim) shared, proj_in (e_dim -> d), proj_out (d -> e_dim);
     logits = proj_out(norm(x)) @ E^T.  E can be shared by future Seed v2.0 specialist seeds.
   * chunked cross-entropy: logits are only ever materialised for --ce-chunk tokens at a time and recomputed in
@@ -28,7 +28,6 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parent if (HERE.parent / 'tokenizers').is_dir() else HERE
 ARCH = "seed-v2.0"
 DEV = torch.device("cpu")
 LN2 = math.log(2.0)
@@ -960,9 +959,9 @@ class TextMix:
 def get_args(argv=None):
     ap = argparse.ArgumentParser(description="Seed v2.0 trainer (dynamic growth only)")
     A = ap.add_argument
-    A("--tokenizer", default=str(REPO / "tokenizers" / "seed-bpe150k-v2" / "tokenizer.json"))
-    A("--mix-json", default=str(HERE / "mix.example.json"), help="list of {name,path,weight,val_path|holdout_frac,sep,license}")
-    A("--out", default=str(REPO / "runs" / "v2-eng1")); A("--fallback-dir", default=None)
+    A("--tokenizer", default=r"D:\seed_v2\tokenizer_v2\tokenizer.json")
+    A("--mix-json", default=r"D:\seed_v2\eng1\mix.json", help="list of {name,path,weight,val_path|holdout_frac,sep,license}")
+    A("--out", default=r"D:\seed_v2\eng1"); A("--fallback-dir", default=None)
     A("--device", default="cuda"); A("--threads", type=int, default=2)
     A("--priority", default="below_normal", choices=["idle", "below_normal", "normal"])
     A("--minutes", type=float, default=1e7, help="LR-schedule horizon; huge = no final decay, train until --target-ce")
@@ -989,6 +988,18 @@ def get_args(argv=None):
     A("--cool-steps", type=int, default=300); A("--cool-frac", type=float, default=0.25)
     A("--rewarm-steps", type=int, default=300); A("--rewarm-floor", type=float, default=0.2)
     A("--trial-steps", type=int, default=300); A("--min-gain", type=float, default=0.0); A("--new-min", type=float, default=0.001)
+    A("--grow-min-abs", type=float, default=0.002,
+      help="keep a grown model if val_ce improves by at least this many nats (OR with --grow-min-rel)")
+    A("--grow-min-rel", type=float, default=0.0005,
+      help="keep if (val_control-val_grown)/val_control >= this (~0.05 percent)")
+    A("--grow-require-contrib", action="store_true",
+      help="also require new_contribution >= --new-min; off by default because function-preserving growth starts near zero")
+    A("--grow-trial-steps", type=int, default=600,
+      help="steps per arm of a growth/immune trial (control and grown each). 0 = use --trial-steps. Default is 2x the original 300.")
+    A("--trial-val-seqs", type=int, default=192,
+      help="held-out sequences for trial comparison (same set for both arms). 0 = use --val-seqs")
+    A("--grow-now", action="store_true",
+      help="run one growth trial immediately after startup/resume. A GROW_NOW file in --out has the same effect and is archived after being read.")
     A("--depth-ratio", type=float, default=4.0); A("--depth-step", type=int, default=2)
     A("--max-layers", type=int, default=24); A("--max-cells", type=int, default=6)
     A("--max-params", type=float, default=150e6); A("--max-rejects", type=int, default=3)
@@ -1081,6 +1092,14 @@ def main():
     log(f"tokenizer {a.tokenizer} vocab {V:,} eos {eos_id} sha {tok_sha} | mix: " +
         ", ".join(f"{s.name} w={p:.3f}" for s, p in zip(mix.src, mix.p)) +
         f" | val {len(vx)} seqs x {a.ctx} = {vy.numel():,} tokens, {int(vbytes.sum()):,} bytes")
+    tvn = a.trial_val_seqs if a.trial_val_seqs and a.trial_val_seqs > 0 else a.val_seqs
+    if tvn > a.val_seqs:
+        tvtok, _tvs = mix.val_set(tvn)
+        tvx, tvy = tvtok[:, :-1].contiguous(), tvtok[:, 1:].contiguous()
+        trial_dec = [(tvx[i:i + a.eval_bs].to(DEV), tvy[i:i + a.eval_bs].to(DEV)) for i in range(0, len(tvx), a.eval_bs)]
+        log(f"trial val {len(tvx)} seqs x {a.ctx} = {tvy.numel():,} tokens (control and grown share this set)")
+    else:
+        trial_dec = dec
 
     @torch.no_grad()
     def eval_full():
@@ -1306,7 +1325,8 @@ def main():
 
     def run_trial(apply_fn, steps=None):
         nonlocal model, opts, step
-        steps = steps or a.trial_steps
+        steps = steps or (a.grow_trial_steps if a.grow_trial_steps else a.trial_steps)
+        batches = trial_dec
         snap = snapshot()
         s0 = step
         S["phase"], S["phase_start"] = "trial", s0
@@ -1314,7 +1334,7 @@ def main():
             safe_train_step()
             if S["fades"]:
                 update_fades()
-        val_ctrl = evaluate(model, dec, amp)
+        val_ctrl = evaluate(model, batches, amp)
         ctrl = snapshot()
         restore(snap); snap = None
         info = apply_fn() or {}
@@ -1324,11 +1344,33 @@ def main():
             safe_train_step()
             if S["fades"]:
                 update_fades()
-        val_new = evaluate(model, dec, amp)
+        val_new = evaluate(model, batches, amp)
         contrib = None
         if info.get("ids"):
             contrib = evaluate(model, use_b, amp, skip=info["ids"]) - evaluate(model, use_b, amp)
-        keep = val_new <= val_ctrl - a.min_gain and (contrib is None or contrib >= info.get("min_contrib", a.new_min))
+        delta = val_ctrl - val_new
+        need_abs = max(float(a.min_gain), float(a.grow_min_abs))
+        need_rel = float(a.grow_min_rel) * val_ctrl if val_ctrl > 0 else float(a.grow_min_rel)
+        beat = (delta >= need_abs) or (delta >= need_rel)
+        min_c = info.get("min_contrib", a.new_min)
+        contrib_ok = (contrib is None) or (contrib >= min_c)
+        require_c = bool(a.grow_require_contrib)
+        keep = beat and (contrib_ok if require_c else True)
+        if keep:
+            reason = (f"keep: val_grown {val_new:.4f} < val_control {val_ctrl:.4f} by {delta:.4f} nats "
+                      f"(need abs {need_abs:.4f} or rel {need_rel:.4f}; trial_steps={steps}, val_batches={len(batches)})")
+            if contrib is not None:
+                reason += f"; new_contribution {contrib:.4f} ({'required' if require_c else 'not required'})"
+        elif not beat:
+            reason = (f"reject: val_grown {val_new:.4f} vs val_control {val_ctrl:.4f} delta {delta:+.4f} "
+                      f"misses margin abs {need_abs:.4f} or rel {need_rel:.4f} "
+                      f"(trial_steps={steps}, val_batches={len(batches)})")
+        else:
+            reason = (f"reject: new_contribution {contrib if contrib is not None else float('nan'):.4f} < {min_c:.4f} "
+                      f"(--grow-require-contrib); val_grown {val_new:.4f} vs val_control {val_ctrl:.4f} delta {delta:+.4f}")
+        log("growth decision: " + reason)
+        info = dict(info, reason=reason, trial_steps=steps, trial_val_batches=len(batches),
+                    grow_min_abs=need_abs, grow_min_rel=float(a.grow_min_rel), delta=delta)
         if not keep:
             restore(ctrl)
         ctrl = None
@@ -1416,7 +1458,11 @@ def main():
             return dict(ids=new_cell_ids(model, newm))
         keep, vc, vn, contrib, info = run_trial(apply)
         event("growth_trial", op=op, frm=old, to=(model.shape_str() if keep else f"(kept {model.shape_str()})"), hunger=st,
-              val_control=round(vc, 4), val_grown=round(vn, 4), new_contribution=None if contrib is None else round(contrib, 4), keep=keep)
+              val_control=round(vc, 4), val_grown=round(vn, 4), new_contribution=None if contrib is None else round(contrib, 4),
+              keep=keep, reason=info.get("reason", ""), trial_steps=info.get("trial_steps"),
+              trial_val_batches=info.get("trial_val_batches"), delta=None if info.get("delta") is None else round(info["delta"], 4),
+              grow_min_abs=info.get("grow_min_abs"), grow_min_rel=info.get("grow_min_rel"),
+              require_contrib=bool(a.grow_require_contrib))
         if keep:
             S["growths"] += 1; S["rejects"] = 0; S["prefer_alt"] = False
             save()
@@ -1449,7 +1495,7 @@ def main():
         res = []
         try:
             ema.swap(model); model.eval()
-            for pr in a.prompts.split("|"):
+            for pr in a.prompts.replace("\\n", "\n").split("|"):
                 pr = pr.replace("\\n", "\n")
                 ids = torch.tensor([tok.encode(pr, add_special_tokens=False).ids], device=DEV)
                 with amp():
@@ -1475,11 +1521,29 @@ def main():
         f"trunk {model.n_params() - model.n_vocab_params():,}) d={a.d} cell=({a.n_head}h x {a.head_dim} + mlp {a.mlp}) "
         f"batch={a.batch}x{a.accum}x{a.ctx}={TOK_STEP:,} tok/step ce_chunk={a.ce_chunk} growth cap {a.max_layers}L x {a.max_cells}K "
         f"<= {a.max_params/1e6:.0f}M params | target val_ce < {a.target_ce} | lineage {model.lineage}")
+    log(f"growth gate: keep if val improves by >= {a.grow_min_abs} nats OR >= {a.grow_min_rel:.4%} relative; "
+        f"new_contribution required={bool(a.grow_require_contrib)} (new_min={a.new_min}); "
+        f"trial_steps={a.grow_trial_steps if a.grow_trial_steps else a.trial_steps} (flag --grow-trial-steps, 0 uses --trial-steps={a.trial_steps}); "
+        f"trial_val_seqs={a.trial_val_seqs if a.trial_val_seqs else a.val_seqs}")
     if step == 0:
         r0 = eval_full()
         event("birth", val_ce=round(r0["ce"], 4), val_bpb=round(r0["bpb"], 4))
     run_tl, n_tl, tok_c = 0.0, 0, 0
     stop_reason = None
+    def consume_grow_now():
+        p = out / "GROW_NOW"
+        flagged = bool(a.grow_now) or p.exists()
+        if p.exists():
+            arch = out / "archive" / f"GROW_NOW-{time.strftime('%Y%m%d-%H%M%S')}"
+            arch.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, arch)
+            p.unlink()
+            log(f"archived GROW_NOW -> {arch}")
+        return flagged
+    if consume_grow_now():
+        log(f"GROW_NOW: starting immediate growth trial at step {step} shape {model.shape_str()}")
+        growth_decision()
+        log(f"GROW_NOW done at step {step} shape {model.shape_str()} phase={S['phase']} params={model.n_params():,}")
     try:
         while True:
             m, prog = lr_mult()
@@ -1582,4 +1646,28 @@ def file_sha16(path):
 
 
 if __name__ == "__main__":
-    main()
+    import faulthandler, traceback, atexit
+    # Write the fault log into this run's --out dir (default matches argparse) so a CPU specialist
+    # cannot append start/atexit/exception records to a different run's faulthandler.log.
+    # Smoke8 (2026-11-28) revealed the old hardcoded eng1 path was shared across processes.
+    _out = r"D:\seed_v2\eng1"
+    _argv = sys.argv
+    if "--out" in _argv:
+        _i = _argv.index("--out")
+        if _i + 1 < len(_argv) and not _argv[_i + 1].startswith("-"):
+            _out = _argv[_i + 1]
+    else:
+        for _a in _argv:
+            if _a.startswith("--out="):
+                _out = _a.split("=", 1)[1]
+                break
+    os.makedirs(_out, exist_ok=True)
+    _fh = open(os.path.join(_out, "faulthandler.log"), "a", buffering=1)
+    faulthandler.enable(file=_fh, all_threads=True)
+    _fh.write(f"--- start {time.strftime(chr(37)+chr(72)+chr(58)+chr(37)+chr(77)+chr(58)+chr(37)+chr(83))} pid {os.getpid()}\n")
+    atexit.register(lambda: _fh.write(f"--- atexit {time.strftime(chr(37)+chr(72)+chr(58)+chr(37)+chr(77)+chr(58)+chr(37)+chr(83))}\n"))
+    try:
+        main()
+    except BaseException:
+        _fh.write("--- EXCEPTION\n" + traceback.format_exc())
+        raise
